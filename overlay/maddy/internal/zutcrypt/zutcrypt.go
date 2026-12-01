@@ -28,7 +28,7 @@ const (
 	magicBlob  = "ZUTC1\x00"
 	magicMeta  = "ZUTC1:"
 	chunkSize  = 64 * 1024
-	idleTTL    = 30 * time.Minute
+	idleTTL    = 5 * time.Minute
 	keyFileVer = byte(1)
 )
 
@@ -73,7 +73,7 @@ func (k *Keyring) Enabled() bool {
 }
 
 func (k *Keyring) reaper() {
-	t := time.NewTicker(5 * time.Minute)
+	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
 	for range t.C {
 		now := time.Now()
