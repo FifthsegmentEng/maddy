@@ -21,12 +21,14 @@ RUN git init -q go-imap-sql && git -C go-imap-sql remote add origin https://gith
     git -C go-imap-sql fetch -q --depth 1 origin "$GO_IMAP_SQL_COMMIT" && git -C go-imap-sql checkout -q FETCH_HEAD
 
 COPY patch.go /src/patch.go
-# COPY overlay/ /src/overlay/
+COPY overlay/go-imap-sql/ /src/go-imap-sql/
+COPY overlay/maddy/ /src/maddy/
 RUN go run /src/patch.go
 
 WORKDIR /src/maddy
 RUN go mod edit -replace github.com/foxcpp/go-imap-sql=../go-imap-sql && \
-    go mod download
+    go mod download && \
+    go test ./internal/zutcrypt
 RUN mkdir -p /pkg/data && \
     cp maddy.conf.docker /pkg/data/maddy.conf && \
     ./build.sh --builddir /tmp --destdir /pkg/ --tags "docker ${ADDITIONAL_BUILD_TAGS}" build install
