@@ -83,4 +83,7 @@ func main() {
 	edit("maddy/internal/cli/ctl/users.go",
 		"\tif beHash, ok := be.(*pass_table.Auth); ok {\n\t\treturn beHash.CreateUserHash(username, pass, ctx.String(\"hash\"), pass_table.HashOpts{\n\t\t\tBcryptCost: ctx.Int(\"bcrypt-cost\"),\n\t\t})\n\t} else if ctx.IsSet(\"hash\") || ctx.IsSet(\"bcrypt-cost\") {\n\t\treturn cli.Exit(\"Error: --hash cannot be used with non-pass_table credentials DB\", 2)\n\t} else {\n\t\treturn be.CreateUser(username, pass)\n\t}",
 		"\tvar err error\n\tif beHash, ok := be.(*pass_table.Auth); ok {\n\t\terr = beHash.CreateUserHash(username, pass, ctx.String(\"hash\"), pass_table.HashOpts{\n\t\t\tBcryptCost: ctx.Int(\"bcrypt-cost\"),\n\t\t})\n\t} else if ctx.IsSet(\"hash\") || ctx.IsSet(\"bcrypt-cost\") {\n\t\treturn cli.Exit(\"Error: --hash cannot be used with non-pass_table credentials DB\", 2)\n\t} else {\n\t\terr = be.CreateUser(username, pass)\n\t}\n\tif err != nil {\n\t\treturn err\n\t}\n\treturn zutcrypt.Default.EnsureKeypair(username, pass)")
+	edit("maddy/internal/cli/ctl/users.go",
+		"\treturn be.SetUserPassword(username, pass)\n}",
+		"\tif err := be.SetUserPassword(username, pass); err != nil {\n\t\treturn err\n\t}\n\treturn zutcrypt.Default.EnsureKeypair(username, pass)\n}")
 }
