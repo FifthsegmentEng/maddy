@@ -8,6 +8,8 @@ type CryptHook interface {
 	WrapReader(username string, r ExtStoreObj) (ExtStoreObj, error)
 	SealMeta(username string, plain []byte) ([]byte, error)
 	OpenMeta(username string, stored []byte) ([]byte, error)
+	GetSearchCache(username string) any
+	SetSearchCache(username string, cache any)
 }
 
 // ActiveCryptHook, when non-nil, encrypts message bodies and cached metadata per user.

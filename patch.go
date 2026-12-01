@@ -27,29 +27,58 @@ func main() {
 	// ── go-imap-sql: hook per-user encryption into blob & cached metadata read/write ──
 	edit("go-imap-sql/mailbox.go",
 		"func (b *Backend) processBody(literal imap.Literal) (bodyStruct, cachedHeader []byte, extBodyKey string, err error) {",
-		"func (b *Backend) processBody(username string, literal imap.Literal) (bodyStruct, cachedHeader []byte, extBodyKey string, err error) {")
+		"func (b *Backend) processBody(username string, literal imap.Literal, searchDoc *[]byte) (bodyStruct, cachedHeader []byte, extBodyKey string, err error) {")
 	edit("go-imap-sql/mailbox.go",
 		"\textWriter, err := b.extStore.Create(extBodyKey, int64(objSize))\n\tif err != nil {\n\t\treturn nil, nil, \"\", err\n\t}\n\tdefer extWriter.Close()",
 		"\textWriter, err := b.extStore.Create(extBodyKey, int64(objSize))\n\tif err != nil {\n\t\treturn nil, nil, \"\", err\n\t}\n\tdefer extWriter.Close()\n\textWriter, err = zutWrapWriter(username, extWriter)\n\tif err != nil {\n\t\treturn nil, nil, \"\", err\n\t}")
 	edit("go-imap-sql/mailbox.go",
+		"\tbodyReader := io.TeeReader(literal, compressW)",
+		"\trawTap := &zutLimitedBuf{max: zutMaxRawTap}\n\tbodyReader := io.TeeReader(literal, io.MultiWriter(compressW, rawTap))")
+	edit("go-imap-sql/mailbox.go",
 		"\tif err := extWriter.Sync(); err != nil {\n\t\treturn nil, nil, \"\", wrapErr(err, \"CreateMessage (Sync)\")\n\t}\n\n\treturn",
-		"\tif err := extWriter.Sync(); err != nil {\n\t\treturn nil, nil, \"\", wrapErr(err, \"CreateMessage (Sync)\")\n\t}\n\tif bodyStruct, err = zutSealMeta(username, bodyStruct); err != nil {\n\t\treturn nil, nil, \"\", wrapErr(err, \"CreateMessage (SealMeta bodyStruct)\")\n\t}\n\tif cachedHeader, err = zutSealMeta(username, cachedHeader); err != nil {\n\t\treturn nil, nil, \"\", wrapErr(err, \"CreateMessage (SealMeta cachedHeader)\")\n\t}\n\n\treturn")
+		"\tif err := extWriter.Sync(); err != nil {\n\t\treturn nil, nil, \"\", wrapErr(err, \"CreateMessage (Sync)\")\n\t}\n\tif bodyStruct, err = zutSealMeta(username, bodyStruct); err != nil {\n\t\treturn nil, nil, \"\", wrapErr(err, \"CreateMessage (SealMeta bodyStruct)\")\n\t}\n\tif cachedHeader, err = zutSealMeta(username, cachedHeader); err != nil {\n\t\treturn nil, nil, \"\", wrapErr(err, \"CreateMessage (SealMeta cachedHeader)\")\n\t}\n\tif searchDoc != nil {\n\t\t*searchDoc, err = zutBuildSearchDocFromRaw(username, rawTap.Bytes())\n\t\tif err != nil {\n\t\t\treturn nil, nil, \"\", wrapErr(err, \"CreateMessage (BuildSearchDoc)\")\n\t\t}\n\t}\n\n\treturn")
 	edit("go-imap-sql/mailbox.go",
 		"bodyStruct, cachedHdr, extBodyKey, err := m.parent.processBody(fullBody)",
-		"bodyStruct, cachedHdr, extBodyKey, err := m.parent.processBody(m.user.username, fullBody)")
+		"var searchDoc []byte\n\tbodyStruct, cachedHdr, extBodyKey, err := m.parent.processBody(m.user.username, fullBody, &searchDoc)")
+	edit("go-imap-sql/mailbox.go",
+		"\tif len(flags) != 0 {\n\t\tparams := m.makeFlagsAddStmtArgs(flags, msgId, msgId)",
+		"\tif err = zutSaveSearchDocTx(tx, m.id, msgId, searchDoc); err != nil {\n\t\tm.parent.logMboxErr(m, err, \"CreateMessage (searchDoc)\")\n\t\treturn wrapErr(err, \"CreateMessage (searchDoc)\")\n\t}\n\n\tif len(flags) != 0 {\n\t\tparams := m.makeFlagsAddStmtArgs(flags, msgId, msgId)")
 
 	edit("go-imap-sql/delivery.go",
+		"\textKey       string\n\tflags        []string",
+		"\textKey       string\n\tsearchDoc    []byte\n\tflags        []string")
+	edit("go-imap-sql/delivery.go",
 		"bodyStruct, cachedHeader, extBodyKey, err := d.b.processParsedBody(headerBlob.Bytes(), header, bodyReader, bodyLen)",
-		"bodyStruct, cachedHeader, extBodyKey, err := d.b.processParsedBody(mbox.user.username, headerBlob.Bytes(), header, bodyReader, bodyLen)")
+		"var searchDoc []byte\n\tbodyStruct, cachedHeader, extBodyKey, err := d.b.processParsedBody(mbox.user.username, headerBlob.Bytes(), header, bodyReader, bodyLen, &searchDoc)")
+	edit("go-imap-sql/delivery.go",
+		"\t\textKey:       extBodyKey,\n\t\tflags:        append([]string(nil), d.flagOverrides[mbox.user.username]...),",
+		"\t\textKey:       extBodyKey,\n\t\tsearchDoc:    searchDoc,\n\t\tflags:        append([]string(nil), d.flagOverrides[mbox.user.username]...),")
+	edit("go-imap-sql/delivery.go",
+		"\t// --- operations that involve flags table ---",
+		"\tif err := zutSaveSearchDocTx(tx, mbox.id, msgId, msg.searchDoc); err != nil {\n\t\treturn wrapErrf(err, \"Commit (searchDoc)\")\n\t}\n\n\t// --- operations that involve flags table ---")
 	edit("go-imap-sql/delivery.go",
 		"func (b *Backend) processParsedBody(headerInput []byte, header textproto.Header, bodyLiteral io.Reader, bodyLen int64) (bodyStruct, cachedHeader []byte, extBodyKey string, err error) {",
-		"func (b *Backend) processParsedBody(username string, headerInput []byte, header textproto.Header, bodyLiteral io.Reader, bodyLen int64) (bodyStruct, cachedHeader []byte, extBodyKey string, err error) {")
+		"func (b *Backend) processParsedBody(username string, headerInput []byte, header textproto.Header, bodyLiteral io.Reader, bodyLen int64, searchDoc *[]byte) (bodyStruct, cachedHeader []byte, extBodyKey string, err error) {")
 	edit("go-imap-sql/delivery.go",
 		"\textWriter, err := b.extStore.Create(extBodyKey, objSize)\n\tif err != nil {\n\t\treturn nil, nil, \"\", err\n\t}",
 		"\textWriter, err := b.extStore.Create(extBodyKey, objSize)\n\tif err != nil {\n\t\treturn nil, nil, \"\", err\n\t}\n\textWriter, err = zutWrapWriter(username, extWriter)\n\tif err != nil {\n\t\textWriter.Close()\n\t\treturn nil, nil, \"\", err\n\t}")
 	edit("go-imap-sql/delivery.go",
+		"\tbufferedBody := bufio.NewReader(io.TeeReader(bodyLiteral, compressW))",
+		"\tbodyTap := &zutLimitedBuf{max: zutMaxRawTap}\n\tbufferedBody := bufio.NewReader(io.TeeReader(bodyLiteral, io.MultiWriter(compressW, bodyTap)))")
+	edit("go-imap-sql/delivery.go",
 		"\tbodyStruct, cachedHeader, _, err = extractCachedData(header, bufferedBody)\n\tif err != nil {\n\t\treturn nil, nil, \"\", err\n\t}",
 		"\tbodyStruct, cachedHeader, _, err = extractCachedData(header, bufferedBody)\n\tif err != nil {\n\t\treturn nil, nil, \"\", err\n\t}\n\tif bodyStruct, err = zutSealMeta(username, bodyStruct); err != nil {\n\t\treturn nil, nil, \"\", err\n\t}\n\tif cachedHeader, err = zutSealMeta(username, cachedHeader); err != nil {\n\t\treturn nil, nil, \"\", err\n\t}")
+	edit("go-imap-sql/delivery.go",
+		"\tif err := extWriter.Close(); err != nil {\n\t\textWriter = nil\n\t\treturn nil, nil, \"\", err\n\t}\n\textWriter = nil",
+		"\tif err := extWriter.Close(); err != nil {\n\t\textWriter = nil\n\t\treturn nil, nil, \"\", err\n\t}\n\textWriter = nil\n\tif searchDoc != nil {\n\t\t*searchDoc, err = zutBuildSearchDoc(username, header, bodyTap.Bytes())\n\t\tif err != nil {\n\t\t\treturn nil, nil, \"\", err\n\t\t}\n\t}")
+
+	edit("go-imap-sql/sql.go",
+		"\tif err != nil {\n\t\treturn wrapErr(err, \"create table flags\")\n\t}",
+		"\tif err != nil {\n\t\treturn wrapErr(err, \"create table flags\")\n\t}\n\t_, err = b.db.Exec(`\n\t\tCREATE TABLE IF NOT EXISTS zut_search_docs (\n\t\t\tmboxId BIGINT NOT NULL,\n\t\t\tmsgId BIGINT NOT NULL,\n\t\t\tdoc BLOB NOT NULL,\n\t\t\tPRIMARY KEY (mboxId, msgId),\n\t\t\tFOREIGN KEY (mboxId, msgId) REFERENCES msgs(mboxId, msgId) ON DELETE CASCADE\n\t\t)`)\n\tif err != nil {\n\t\treturn wrapErr(err, \"create table zut_search_docs\")\n\t}")
+
+	edit("go-imap-sql/search.go",
+		"\tneedBody := searchNeedsBody(criteria)\n\trows, err := m.parent.searchFetchNoSeq.Query(m.id)",
+		"\tneedBody := searchNeedsBody(criteria)\n\tif needBody && ActiveCryptHook != nil {\n\t\treturn m.zutSearchMessages(uid, criteria)\n\t}\n\trows, err := m.parent.searchFetchNoSeq.Query(m.id)")
 
 	edit("go-imap-sql/fetch.go",
 		"\t\tif data.cachedHeaderBlob != nil {\n\t\t\tif err := json.Unmarshal(data.cachedHeaderBlob, &data.cachedHeader); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n\t\tif data.bodyStructureBlob != nil {\n\t\t\tvar stored storedBodyStructure\n\t\t\tif err := json.Unmarshal(data.bodyStructureBlob, &stored); err != nil {",

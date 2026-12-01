@@ -42,9 +42,10 @@ var (
 var Default = NewFromEnv()
 
 type cachedKey struct {
-	priv     *ecdh.PrivateKey
-	raw      []byte
-	lastUsed time.Time
+	priv        *ecdh.PrivateKey
+	raw         []byte
+	lastUsed    time.Time
+	searchCache any
 }
 
 type Keyring struct {
@@ -208,12 +209,40 @@ func (k *Keyring) Unlock(username, password string) error {
 
 	uid := userID(username)
 	k.mu.Lock()
+	var prevCache any
 	if old, ok := k.keys[uid]; ok {
 		zeroBytes(old.raw)
+		prevCache = old.searchCache
 	}
-	k.keys[uid] = &cachedKey{priv: priv, raw: raw, lastUsed: time.Now()}
+	k.keys[uid] = &cachedKey{priv: priv, raw: raw, lastUsed: time.Now(), searchCache: prevCache}
 	k.mu.Unlock()
 	return nil
+}
+
+// GetSearchCache returns the user's in-memory search index if their key is unlocked.
+func (k *Keyring) GetSearchCache(username string) any {
+	uid := userID(username)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	ck, ok := k.keys[uid]
+	if !ok {
+		return nil
+	}
+	ck.lastUsed = time.Now()
+	return ck.searchCache
+}
+
+// SetSearchCache attaches an in-memory search index to an unlocked user's key entry.
+func (k *Keyring) SetSearchCache(username string, cache any) {
+	uid := userID(username)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	ck, ok := k.keys[uid]
+	if !ok {
+		return
+	}
+	ck.lastUsed = time.Now()
+	ck.searchCache = cache
 }
 
 func (k *Keyring) getPrivate(username string) (*ecdh.PrivateKey, error) {
