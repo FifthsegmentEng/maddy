@@ -104,3 +104,35 @@ func TestRoundTripStreamAndMeta(t *testing.T) {
 		t.Fatalf("OpenMeta(legacy): %v", err)
 	}
 }
+
+func TestSearchCacheLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	k := New(dir)
+	if err := k.EnsureKeypair("alice@zut.no", "s3cr3t"); err != nil {
+		t.Fatalf("EnsureKeypair: %v", err)
+	}
+
+	// Locked: GetSearchCache must return nil and SetSearchCache must be a no-op.
+	if got := k.GetSearchCache("alice@zut.no"); got != nil {
+		t.Fatalf("expected nil cache while locked, got %v", got)
+	}
+	k.SetSearchCache("alice@zut.no", "should-not-stick")
+	if err := k.Unlock("alice@zut.no", "s3cr3t"); err != nil {
+		t.Fatalf("Unlock: %v", err)
+	}
+	if got := k.GetSearchCache("alice@zut.no"); got != nil {
+		t.Fatalf("expected nil cache after locked SetSearchCache, got %v", got)
+	}
+
+	// Unlocked: SetSearchCache persists across GetSearchCache and re-Unlock.
+	k.SetSearchCache("alice@zut.no", "idx-v1")
+	if got := k.GetSearchCache("alice@zut.no"); got != "idx-v1" {
+		t.Fatalf("expected idx-v1, got %v", got)
+	}
+	if err := k.Unlock("alice@zut.no", "s3cr3t"); err != nil {
+		t.Fatalf("Unlock(2): %v", err)
+	}
+	if got := k.GetSearchCache("alice@zut.no"); got != "idx-v1" {
+		t.Fatalf("expected idx-v1 preserved on re-unlock, got %v", got)
+	}
+}
