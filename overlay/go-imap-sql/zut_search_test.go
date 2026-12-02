@@ -87,4 +87,39 @@ func TestZutSearchDocAndMatch(t *testing.T) {
 	}) {
 		t.Fatal("expected <style> block to be stripped")
 	}
+
+	// Verify Bloom filter + zutUnpacker reuse.
+	comp, err := ActiveCryptHook.OpenMeta("alice@zut.no", sealed)
+	if err != nil {
+		t.Fatalf("OpenMeta: %v", err)
+	}
+	var unpacker zutUnpacker
+	defer unpacker.close()
+	for i := 0; i < 3; i++ {
+		uDoc, err := unpacker.unpack(comp)
+		if err != nil {
+			t.Fatalf("unpacker.unpack[%d]: %v", i, err)
+		}
+		if uDoc.Body != doc.Body {
+			t.Fatalf("unpack mismatch: got %q want %q", uDoc.Body, doc.Body)
+		}
+	}
+	bloom := zutComputeBloom(doc)
+	if !zutCompileBloomQuery(&imap.SearchCriteria{Body: []string{"boarding pass"}}).mayMatch(&bloom) {
+		t.Fatal("expected Bloom filter to match 'boarding pass'")
+	}
+	if !zutCompileBloomQuery(&imap.SearchCriteria{Header: textproto.MIMEHeader{"Subject": {"Flight Ticket"}}}).mayMatch(&bloom) {
+		t.Fatal("expected Bloom filter to match Subject 'Flight Ticket'")
+	}
+	if zutCompileBloomQuery(&imap.SearchCriteria{Text: []string{"xyzzynonexistent999"}}).mayMatch(&bloom) {
+		t.Fatal("expected Bloom filter to reject 'xyzzynonexistent999'")
+	}
+	if !zutCompileBloomQuery(&imap.SearchCriteria{
+		Or: [][2]*imap.SearchCriteria{{
+			{Text: []string{"xyzzynonexistent999"}},
+			{Body: []string{"boarding"}},
+		}},
+	}).mayMatch(&bloom) {
+		t.Fatal("expected Bloom filter OR query to match")
+	}
 }
