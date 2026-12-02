@@ -24,10 +24,12 @@ import (
 )
 
 const (
-	zutMaxRawTap      = 256 * 1024 // capture up to 256 KiB of raw message for indexing
-	zutMaxIndexText   = 16 * 1024  // store up to 16 KiB of normalized body text per message
-	zutBackfillBatch  = 250        // SQLite transaction batch size during backfill
-	zutBackfillGCCad  = 1000       // run runtime.GC() every N backfilled messages
+	zutMaxRawTap     = 256 * 1024 // capture up to 256 KiB of raw message for indexing
+	zutMaxIndexText  = 16 * 1024  // store up to 16 KiB of normalized body text per message
+	zutBackfillBatch = 250        // SQLite transaction batch size during backfill
+	zutBackfillGCCad = 1000       // run runtime.GC() every N backfilled messages
+	zutBloomBytes    = 256        // 2048-bit per-message trigram Bloom filter
+	zutBloomMask     = zutBloomBytes*8 - 1
 )
 
 // zutLimitedBuf captures up to max bytes written to it while always returning len(p), nil
@@ -60,16 +62,22 @@ type zutSearchDoc struct {
 	Body     string            `json:"b,omitempty"`
 }
 
-// zutUserSearchCache stores zlib-compressed JSON docs per (mboxId, msgId)
-// to keep in-memory footprint minimal (~1 KB/msg) for 30k+ message mailboxes.
+type zutCachedDoc struct {
+	comp  []byte
+	bloom [zutBloomBytes]byte
+}
+
+// zutUserSearchCache stores zlib-compressed JSON docs plus a 256-byte trigram
+// Bloom filter per (mboxId, msgId) so searches skip non-matching docs without
+// decompressing them (~8.6 MB overhead for 33k messages).
 type zutUserSearchCache struct {
 	mu     sync.RWMutex
-	mboxes map[uint64]map[uint32][]byte
+	mboxes map[uint64]map[uint32]zutCachedDoc
 }
 
 func newZutUserSearchCache() *zutUserSearchCache {
 	return &zutUserSearchCache{
-		mboxes: make(map[uint64]map[uint32][]byte),
+		mboxes: make(map[uint64]map[uint32]zutCachedDoc),
 	}
 }
 
@@ -301,6 +309,49 @@ func zutBuildSearchDoc(username string, hdr textproto.Header, bodyBytes []byte) 
 	return zutSealMeta(username, comp.Bytes())
 }
 
+type zutUnpacker struct {
+	zr      io.ReadCloser
+	scratch bytes.Buffer
+}
+
+func (u *zutUnpacker) unpack(comp []byte) (*zutSearchDoc, error) {
+	br := bytes.NewReader(comp)
+	if u.zr == nil {
+		zr, err := zlib.NewReader(br)
+		if err != nil {
+			return nil, err
+		}
+		u.zr = zr
+	} else if r, ok := u.zr.(zlib.Resetter); ok {
+		if err := r.Reset(br, nil); err != nil {
+			return nil, err
+		}
+	} else {
+		_ = u.zr.Close()
+		zr, err := zlib.NewReader(br)
+		if err != nil {
+			return nil, err
+		}
+		u.zr = zr
+	}
+	u.scratch.Reset()
+	if _, err := io.Copy(&u.scratch, u.zr); err != nil {
+		return nil, err
+	}
+	var doc zutSearchDoc
+	if err := json.Unmarshal(u.scratch.Bytes(), &doc); err != nil {
+		return nil, err
+	}
+	return &doc, nil
+}
+
+func (u *zutUnpacker) close() {
+	if u.zr != nil {
+		_ = u.zr.Close()
+		u.zr = nil
+	}
+}
+
 func zutUnpackDoc(comp []byte, scratch *bytes.Buffer) (*zutSearchDoc, error) {
 	zr, err := zlib.NewReader(bytes.NewReader(comp))
 	if err != nil {
@@ -316,6 +367,107 @@ func zutUnpackDoc(comp []byte, scratch *bytes.Buffer) (*zutSearchDoc, error) {
 		return nil, err
 	}
 	return &doc, nil
+}
+
+func zutTrigramBits(b0, b1, b2 byte) (uint16, uint16) {
+	h1 := uint32(b0)*16777619 ^ uint32(b1)*2166136261 ^ uint32(b2)*2654435761
+	h1 ^= h1 >> 16
+	h2 := uint32(b2)*16777619 ^ uint32(b0)*2246822519 ^ uint32(b1)*3266489917
+	h2 ^= h2 >> 15
+	return uint16(h1 & zutBloomMask), uint16(h2 & zutBloomMask)
+}
+
+func zutAddStringToBloom(bloom *[zutBloomBytes]byte, s string) {
+	if len(s) < 3 {
+		return
+	}
+	for i := 0; i <= len(s)-3; i++ {
+		p1, p2 := zutTrigramBits(s[i], s[i+1], s[i+2])
+		bloom[p1>>3] |= 1 << (p1 & 7)
+		bloom[p2>>3] |= 1 << (p2 & 7)
+	}
+}
+
+func zutComputeBloom(doc *zutSearchDoc) [zutBloomBytes]byte {
+	var bloom [zutBloomBytes]byte
+	if doc != nil {
+		zutAddStringToBloom(&bloom, doc.AllHdrs)
+		zutAddStringToBloom(&bloom, doc.Body)
+	}
+	return bloom
+}
+
+type zutBloomQuery struct {
+	mask [zutBloomBytes]byte
+	idxs []uint8
+	ors  [][2]*zutBloomQuery
+}
+
+func zutCompileBloomQuery(c *imap.SearchCriteria) *zutBloomQuery {
+	q := &zutBloomQuery{}
+	for _, vals := range c.Header {
+		for _, v := range vals {
+			if lv := zutCollapseSpace(v); len(lv) >= 3 {
+				zutAddStringToBloom(&q.mask, lv)
+			}
+		}
+	}
+	for _, s := range c.Body {
+		if ls := zutCollapseSpace(s); len(ls) >= 3 {
+			zutAddStringToBloom(&q.mask, ls)
+		}
+	}
+	for _, s := range c.Text {
+		if ls := zutCollapseSpace(s); len(ls) >= 3 {
+			zutAddStringToBloom(&q.mask, ls)
+		}
+	}
+	for i := 0; i < zutBloomBytes; i++ {
+		if q.mask[i] != 0 {
+			q.idxs = append(q.idxs, uint8(i))
+		}
+	}
+	for _, pair := range c.Or {
+		q.ors = append(q.ors, [2]*zutBloomQuery{
+			zutCompileBloomQuery(pair[0]),
+			zutCompileBloomQuery(pair[1]),
+		})
+	}
+	return q
+}
+
+func (q *zutBloomQuery) mayMatch(bloom *[zutBloomBytes]byte) bool {
+	for _, idx := range q.idxs {
+		if bloom[idx]&q.mask[idx] != q.mask[idx] {
+			return false
+		}
+	}
+	for _, pair := range q.ors {
+		if !pair[0].mayMatch(bloom) && !pair[1].mayMatch(bloom) {
+			return false
+		}
+	}
+	return true
+}
+
+func zutNeedsDoc(c *imap.SearchCriteria) bool {
+	if !c.SentSince.IsZero() || !c.SentBefore.IsZero() {
+		return true
+	}
+	if len(c.Header) > 0 || len(c.Body) > 0 || len(c.Text) > 0 {
+		return true
+	}
+	for _, neg := range c.Not {
+		if zutNeedsDoc(neg) {
+			return true
+		}
+	}
+	for _, pair := range c.Or {
+		if zutNeedsDoc(pair[0]) || zutNeedsDoc(pair[1]) {
+			return true
+		}
+	}
+	return false
 }
 
 func zutDecodeSearchDoc(username string, stored []byte) (*zutSearchDoc, error) {
@@ -436,7 +588,7 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 	cache.mu.Lock()
 	mboxDocs := cache.mboxes[m.id]
 	if mboxDocs == nil {
-		mboxDocs = make(map[uint32][]byte, len(metas))
+		mboxDocs = make(map[uint32]zutCachedDoc, len(metas))
 		cache.mboxes[m.id] = mboxDocs
 	}
 	// Prune expunged messages from in-memory cache.
@@ -454,7 +606,12 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 	cache.mu.Unlock()
 
 	if len(missing) > 0 {
-		loaded := make(map[uint32][]byte, len(missing))
+		loaded := make(map[uint32]zutCachedDoc, len(missing))
+		type rawDocRow struct {
+			id   uint32
+			blob []byte
+		}
+		var rawRows []rawDocRow
 		docRows, err := m.parent.db.Query(`SELECT msgId, doc FROM zut_search_docs WHERE mboxId = ?`, m.id)
 		if err == nil {
 			for docRows.Next() {
@@ -472,15 +629,54 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 				if already {
 					continue
 				}
-				if comp, err := zutOpenMeta(m.user.username, blob); err == nil {
-					loaded[id] = comp
-				}
+				rawRows = append(rawRows, rawDocRow{id: id, blob: append([]byte(nil), blob...)})
 			}
 			docRows.Close()
 		}
 
+		if len(rawRows) > 0 {
+			out := make([]zutCachedDoc, len(rawRows))
+			okFlags := make([]bool, len(rawRows))
+			workers := min(max(runtime.GOMAXPROCS(0), 1), len(rawRows))
+			var wg sync.WaitGroup
+			chunk := (len(rawRows) + workers - 1) / workers
+			for w := 0; w < workers; w++ {
+				start := w * chunk
+				end := min(start+chunk, len(rawRows))
+				if start >= end {
+					break
+				}
+				wg.Add(1)
+				go func(s, e int) {
+					defer wg.Done()
+					var unpacker zutUnpacker
+					defer unpacker.close()
+					for i := s; i < e; i++ {
+						comp, err := zutOpenMeta(m.user.username, rawRows[i].blob)
+						if err != nil {
+							continue
+						}
+						var bloom [zutBloomBytes]byte
+						if doc, err := unpacker.unpack(comp); err == nil {
+							bloom = zutComputeBloom(doc)
+						}
+						out[i] = zutCachedDoc{comp: comp, bloom: bloom}
+						okFlags[i] = true
+					}
+				}(start, end)
+			}
+			wg.Wait()
+			for i, ok := range okFlags {
+				if ok {
+					loaded[rawRows[i].id] = out[i]
+				}
+			}
+		}
+
 		// Backfill any messages that still have no row in zut_search_docs, batched in transactions.
 		pending := make([]zutPendingDoc, 0, zutBackfillBatch)
+		var backfillUnpacker zutUnpacker
+		defer backfillUnpacker.close()
 		built := 0
 		for _, r := range missing {
 			if _, ok := loaded[r.msgId]; ok {
@@ -491,7 +687,11 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 				m.parent.logMboxErr(m, err, "zutSearchMessages: backfill", r.extBodyKey)
 				continue
 			}
-			loaded[r.msgId] = comp
+			var bloom [zutBloomBytes]byte
+			if doc, err := backfillUnpacker.unpack(comp); err == nil {
+				bloom = zutComputeBloom(doc)
+			}
+			loaded[r.msgId] = zutCachedDoc{comp: comp, bloom: bloom}
 			if len(sealed) > 0 {
 				pending = append(pending, zutPendingDoc{msgId: r.msgId, sealed: sealed})
 				if len(pending) >= zutBackfillBatch {
@@ -510,8 +710,8 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 
 		if len(loaded) > 0 {
 			cache.mu.Lock()
-			for id, comp := range loaded {
-				mboxDocs[id] = comp
+			for id, entry := range loaded {
+				mboxDocs[id] = entry
 			}
 			cache.mu.Unlock()
 		}
@@ -520,7 +720,14 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 	cache.mu.RLock()
 	defer cache.mu.RUnlock()
 
-	var scratch bytes.Buffer
+	needsDoc := zutNeedsDoc(criteria)
+	var bloomQ *zutBloomQuery
+	if needsDoc {
+		bloomQ = zutCompileBloomQuery(criteria)
+	}
+
+	var unpacker zutUnpacker
+	defer unpacker.close()
 	var res []uint32
 	for _, r := range metas {
 		var seqNum uint32
@@ -534,9 +741,21 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 		if !zutMatchMetaOnly(r, seqNum, criteria) {
 			continue
 		}
+		if !needsDoc {
+			if uid {
+				res = append(res, r.msgId)
+			} else {
+				res = append(res, seqNum)
+			}
+			continue
+		}
+		entry, hasEntry := mboxDocs[r.msgId]
+		if hasEntry && !bloomQ.mayMatch(&entry.bloom) {
+			continue
+		}
 		var doc *zutSearchDoc
-		if comp := mboxDocs[r.msgId]; len(comp) > 0 {
-			doc, _ = zutUnpackDoc(comp, &scratch)
+		if len(entry.comp) > 0 {
+			doc, _ = unpacker.unpack(entry.comp)
 		}
 		if zutMatchCriteria(r, doc, seqNum, criteria) {
 			if uid {
