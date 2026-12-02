@@ -252,6 +252,44 @@ func zutBuildSearchDocFromRaw(username string, raw []byte) ([]byte, error) {
 	return zutBuildSearchDoc(username, hdr, bodyBytes)
 }
 
+func zutParseDateAny(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := mail.ParseDate(s); err == nil {
+		return t, true
+	}
+	// Strip trailing parenthetical comment like "(UTC)" or "(GMT+01:00)"
+	if idx := strings.LastIndex(s, "("); idx > 0 && strings.HasSuffix(s, ")") {
+		s = strings.TrimSpace(s[:idx])
+		if t, err := mail.ParseDate(s); err == nil {
+			return t, true
+		}
+	}
+	layouts := []string{
+		"Mon, 2 Jan 2006 15:04:05 -0700",
+		"2 Jan 2006 15:04:05 -0700",
+		"Mon, 2 Jan 2006 15:04:05 MST",
+		"2 Jan 2006 15:04:05 MST",
+		"Mon, 02 Jan 2006 15:04:05 -0700",
+		"02 Jan 2006 15:04:05 -0700",
+		time.RFC1123Z,
+		time.RFC1123,
+		time.RFC822Z,
+		time.RFC822,
+		time.RFC3339,
+		"2006-01-02 15:04:05 -0700",
+		"2006-01-02 15:04:05",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 func zutBuildSearchDoc(username string, hdr textproto.Header, bodyBytes []byte) ([]byte, error) {
 	if ActiveCryptHook == nil {
 		return nil, nil
@@ -264,7 +302,7 @@ func zutBuildSearchDoc(username string, hdr textproto.Header, bodyBytes []byte) 
 		k := strings.ToLower(strings.TrimSpace(f.Key()))
 		v := zutCollapseSpace(zutDecodeHeaderVal(f.Value()))
 		if k == "date" && doc.SentUnix == 0 {
-			if t, err := mail.ParseDate(strings.TrimSpace(f.Value())); err == nil {
+			if t, ok := zutParseDateAny(f.Value()); ok {
 				doc.SentUnix = t.Unix()
 			}
 		}
@@ -1111,7 +1149,7 @@ func (m *Mailbox) zutSortByDate(uid bool, reverse bool, msgs []uint32) ([]uint32
 	}
 
 	dates := make(map[uint32]int64, len(msgs))
-	rows, err := m.parent.db.Query(`SELECT msgId, sentDate FROM zut_sent_dates WHERE mboxId = ?`, m.id)
+	rows, err := m.parent.db.Query(`SELECT msgId, sentDate FROM zut_sent_dates_v2 WHERE mboxId = ?`, m.id)
 	if err != nil {
 		return nil, false
 	}
@@ -1168,7 +1206,7 @@ func (m *Mailbox) zutSortByDate(uid bool, reverse bool, msgs []uint32) ([]uint32
 			if err != nil {
 				return
 			}
-			stmt, err := tx.Prepare(`INSERT OR REPLACE INTO zut_sent_dates(mboxId, msgId, sentDate) VALUES (?, ?, ?)`)
+			stmt, err := tx.Prepare(`INSERT OR REPLACE INTO zut_sent_dates_v2(mboxId, msgId, sentDate) VALUES (?, ?, ?)`)
 			if err != nil {
 				_ = tx.Rollback()
 				return
@@ -1206,10 +1244,19 @@ func (m *Mailbox) zutSortByDate(uid bool, reverse bool, msgs []uint32) ([]uint32
 							continue
 						}
 						doc, err := unpacker.unpack(comp)
-						if err != nil || doc.SentUnix == 0 {
+						if err != nil {
 							continue
 						}
-						out[i] = dateItem{id: batch[i].id, ts: doc.SentUnix}
+						ts := doc.SentUnix
+						if ts == 0 {
+							if t, ok := zutParseDateAny(doc.Headers["date"]); ok {
+								ts = t.Unix()
+							}
+						}
+						if ts == 0 {
+							continue
+						}
+						out[i] = dateItem{id: batch[i].id, ts: ts}
 						okFlags[i] = true
 					}
 				}(start, end)
@@ -1263,6 +1310,7 @@ func (m *Mailbox) zutSortByDate(uid bool, reverse bool, msgs []uint32) ([]uint32
 			}
 		}
 		flushDates(fallbackSave)
+		m.parent.Opts.Log.Printf("zutSortByDate: mbox=%d msgs=%d missing=%d", m.id, len(msgs), len(missing))
 	}
 
 	sorted := make([]uint32, len(msgs))
