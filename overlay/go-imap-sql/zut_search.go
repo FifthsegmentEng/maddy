@@ -62,17 +62,21 @@ type zutSearchDoc struct {
 	Body     string            `json:"b,omitempty"`
 }
 
+type zutPosting struct {
+	lastID uint32
+	data   []byte
+}
+
 type zutMboxIndex struct {
-	docs     map[uint32][]byte // msgId -> zlib-compressed JSON doc
-	postings map[uint32][]byte // 24-bit trigram -> delta-varint encoded sorted msgIds
-	lastID   map[uint32]uint32 // last msgId appended to each trigram posting list
+	loadMu   sync.Mutex
+	docs     map[uint32][]byte      // msgId -> zlib-compressed JSON doc
+	postings map[uint32]*zutPosting // 24-bit trigram -> delta-varint encoded sorted msgIds
 }
 
 func newZutMboxIndex(capHint int) *zutMboxIndex {
 	return &zutMboxIndex{
 		docs:     make(map[uint32][]byte, capHint),
-		postings: make(map[uint32][]byte, 16384),
-		lastID:   make(map[uint32]uint32, 16384),
+		postings: make(map[uint32]*zutPosting, 32768),
 	}
 }
 
@@ -377,6 +381,18 @@ func zutUnpackDoc(comp []byte, scratch *bytes.Buffer) (*zutSearchDoc, error) {
 	return &doc, nil
 }
 
+var zutIndexedHeaders = []string{"from", "to", "cc", "bcc", "subject", "reply-to"}
+
+func zutIsIndexedHeader(k string) bool {
+	lk := strings.ToLower(k)
+	for _, h := range zutIndexedHeaders {
+		if lk == h {
+			return true
+		}
+	}
+	return false
+}
+
 func zutExtractUniqueTrigrams(doc *zutSearchDoc, seen map[uint32]uint32, stamp uint32) []uint32 {
 	if doc == nil {
 		return nil
@@ -395,21 +411,52 @@ func zutExtractUniqueTrigrams(doc *zutSearchDoc, seen map[uint32]uint32, stamp u
 			out = append(out, tri)
 		}
 	}
-	addStr(doc.AllHdrs)
-	addStr(doc.Body)
+	for _, h := range zutIndexedHeaders {
+		if v := doc.Headers[h]; v != "" {
+			addStr(v)
+		}
+	}
+	// Index body text, skipping >48-byte unbroken tokens (base64/tracking URLs).
+	body := doc.Body
+	if len(body) > 8192 {
+		body = body[:8192]
+	}
+	start := 0
+	for i := 0; i <= len(body); i++ {
+		if i == len(body) || body[i] == ' ' {
+			tok := body[start:i]
+			if len(tok) >= 3 && len(tok) <= 48 {
+				addStr(tok)
+			}
+			start = i + 1
+		}
+	}
+	for i := 0; i <= len(body)-3; i++ {
+		if body[i] == ' ' || body[i+1] == ' ' || body[i+2] == ' ' {
+			tri := uint32(body[i])<<16 | uint32(body[i+1])<<8 | uint32(body[i+2])
+			if seen[tri] != stamp {
+				seen[tri] = stamp
+				out = append(out, tri)
+			}
+		}
+	}
 	return out
 }
 
 func (idx *zutMboxIndex) addTrigramsMonotonic(msgId uint32, trigrams []uint32, varintBuf *[binary.MaxVarintLen32]byte) {
 	for _, tri := range trigrams {
-		prev := idx.lastID[tri]
-		if msgId <= prev && prev != 0 {
+		p := idx.postings[tri]
+		if p == nil {
+			p = &zutPosting{}
+			idx.postings[tri] = p
+		}
+		if msgId <= p.lastID && p.lastID != 0 {
 			continue
 		}
-		delta := msgId - prev
-		idx.lastID[tri] = msgId
+		delta := msgId - p.lastID
+		p.lastID = msgId
 		n := binary.PutUvarint(varintBuf[:], uint64(delta))
-		idx.postings[tri] = append(idx.postings[tri], varintBuf[:n]...)
+		p.data = append(p.data, varintBuf[:n]...)
 	}
 }
 
@@ -478,7 +525,7 @@ func zutUnionSorted(a, b []uint32) []uint32 {
 	return out
 }
 
-func zutCollectQueryTrigrams(s string, seen map[uint32]struct{}, lists *[][]byte, postings map[uint32][]byte) bool {
+func zutCollectQueryTrigrams(s string, seen map[uint32]struct{}, lists *[][]byte, postings map[uint32]*zutPosting) bool {
 	ls := zutCollapseSpace(s)
 	if len(ls) < 3 {
 		return true
@@ -490,10 +537,10 @@ func zutCollectQueryTrigrams(s string, seen map[uint32]struct{}, lists *[][]byte
 		}
 		seen[tri] = struct{}{}
 		p := postings[tri]
-		if len(p) == 0 {
+		if p == nil || len(p.data) == 0 {
 			return false
 		}
-		*lists = append(*lists, p)
+		*lists = append(*lists, p.data)
 	}
 	return true
 }
@@ -505,7 +552,10 @@ func (idx *zutMboxIndex) queryCandidates(c *imap.SearchCriteria) ([]uint32, bool
 	seen := make(map[uint32]struct{}, 16)
 	var lists [][]byte
 
-	for _, vals := range c.Header {
+	for k, vals := range c.Header {
+		if !zutIsIndexedHeader(k) {
+			continue
+		}
 		for _, v := range vals {
 			if !zutCollectQueryTrigrams(v, seen, &lists, idx.postings) {
 				return nil, true
@@ -711,6 +761,10 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 		mboxIdx = newZutMboxIndex(len(metas))
 		cache.mboxes[m.id] = mboxIdx
 	}
+	cache.mu.Unlock()
+
+	mboxIdx.loadMu.Lock()
+	cache.mu.Lock()
 	// Prune expunged messages from in-memory doc map.
 	for id := range mboxIdx.docs {
 		if _, ok := present[id]; !ok {
@@ -866,6 +920,7 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 			m.zutFlushBackfill(pending)
 		}
 	}
+	mboxIdx.loadMu.Unlock()
 
 	cache.mu.RLock()
 	defer cache.mu.RUnlock()
