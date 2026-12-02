@@ -74,7 +74,7 @@ func main() {
 
 	edit("go-imap-sql/sql.go",
 		"\tif err != nil {\n\t\treturn wrapErr(err, \"create table flags\")\n\t}",
-		"\tif err != nil {\n\t\treturn wrapErr(err, \"create table flags\")\n\t}\n\t_, err = b.db.Exec(`\n\t\tCREATE TABLE IF NOT EXISTS zut_search_docs (\n\t\t\tmboxId BIGINT NOT NULL,\n\t\t\tmsgId BIGINT NOT NULL,\n\t\t\tdoc BLOB NOT NULL,\n\t\t\tPRIMARY KEY (mboxId, msgId),\n\t\t\tFOREIGN KEY (mboxId, msgId) REFERENCES msgs(mboxId, msgId) ON DELETE CASCADE\n\t\t)`)\n\tif err != nil {\n\t\treturn wrapErr(err, \"create table zut_search_docs\")\n\t}")
+		"\tif err != nil {\n\t\treturn wrapErr(err, \"create table flags\")\n\t}\n\t_, err = b.db.Exec(`\n\t\tCREATE TABLE IF NOT EXISTS zut_search_docs (\n\t\t\tmboxId BIGINT NOT NULL,\n\t\t\tmsgId BIGINT NOT NULL,\n\t\t\tdoc BLOB NOT NULL,\n\t\t\tPRIMARY KEY (mboxId, msgId),\n\t\t\tFOREIGN KEY (mboxId, msgId) REFERENCES msgs(mboxId, msgId) ON DELETE CASCADE\n\t\t)`)\n\tif err != nil {\n\t\treturn wrapErr(err, \"create table zut_search_docs\")\n\t}\n\t_, err = b.db.Exec(`\n\t\tCREATE TABLE IF NOT EXISTS zut_sent_dates (\n\t\t\tmboxId BIGINT NOT NULL,\n\t\t\tmsgId BIGINT NOT NULL,\n\t\t\tsentDate BIGINT NOT NULL,\n\t\t\tPRIMARY KEY (mboxId, msgId),\n\t\t\tFOREIGN KEY (mboxId, msgId) REFERENCES msgs(mboxId, msgId) ON DELETE CASCADE\n\t\t)`)\n\tif err != nil {\n\t\treturn wrapErr(err, \"create table zut_sent_dates\")\n\t}")
 
 	edit("go-imap-sql/search.go",
 		"\tneedBody := searchNeedsBody(criteria)\n\trows, err := m.parent.searchFetchNoSeq.Query(m.id)",
@@ -87,6 +87,9 @@ func main() {
 		"\trdr, err := m.parent.extStore.Open(extBodyKey)\n\tif err != nil {\n\t\treturn BufferedReadCloser{}, wrapErr(err, \"openBody\")\n\t}",
 		"\trdr, err := m.parent.extStore.Open(extBodyKey)\n\tif err != nil {\n\t\treturn BufferedReadCloser{}, wrapErr(err, \"openBody\")\n\t}\n\trdr, err = zutWrapReader(m.user.username, rdr)\n\tif err != nil {\n\t\trdr.Close()\n\t\treturn BufferedReadCloser{}, wrapErr(err, \"openBody\")\n\t}")
 
+	edit("go-imap-sql/sortthread.go",
+		"\tif len(msgs) == 0 {\n\t\tif uid {\n\t\t\treturn nil, nil\n\t\t}\n\t\treturn nil, errors.New(\"No messages matched the criteria\")\n\t}",
+		"\tif len(msgs) == 0 {\n\t\tif uid {\n\t\t\treturn nil, nil\n\t\t}\n\t\treturn nil, errors.New(\"No messages matched the criteria\")\n\t}\n\tif len(sortCrit) == 1 && sortCrit[0].Field == \"DATE\" && ActiveCryptHook != nil {\n\t\tif sorted, ok := m.zutSortByDate(uid, sortCrit[0].Reverse, msgs); ok {\n\t\t\treturn sorted, nil\n\t\t}\n\t}")
 	edit("go-imap-sql/sortthread.go",
 		"\t\t\tif err := json.Unmarshal(cachedHeaderBlob, &key.CachedHeader); err != nil {",
 		"\t\t\tdecHdr, err := zutOpenMeta(m.user.username, cachedHeaderBlob)\n\t\t\tif err != nil {\n\t\t\t\tm.parent.logMboxErr(m, err, \"headerMetaScan: cachedHeader decrypt\", seqSet)\n\t\t\t\trows.Close()\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\tif err := json.Unmarshal(decHdr, &key.CachedHeader); err != nil {")
