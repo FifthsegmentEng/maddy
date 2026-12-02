@@ -10,6 +10,7 @@ import (
 	"io"
 	"mime"
 	"net/mail"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -23,8 +24,10 @@ import (
 )
 
 const (
-	zutMaxRawTap    = 512 * 1024 // capture up to 512 KiB of raw message for indexing
-	zutMaxIndexText = 64 * 1024  // store up to 64 KiB of normalized body text per message
+	zutMaxRawTap      = 256 * 1024 // capture up to 256 KiB of raw message for indexing
+	zutMaxIndexText   = 16 * 1024  // store up to 16 KiB of normalized body text per message
+	zutBackfillBatch  = 250        // SQLite transaction batch size during backfill
+	zutBackfillGCCad  = 1000       // run runtime.GC() every N backfilled messages
 )
 
 // zutLimitedBuf captures up to max bytes written to it while always returning len(p), nil
@@ -57,14 +60,16 @@ type zutSearchDoc struct {
 	Body     string            `json:"b,omitempty"`
 }
 
+// zutUserSearchCache stores zlib-compressed JSON docs per (mboxId, msgId)
+// to keep in-memory footprint minimal (~1 KB/msg) for 30k+ message mailboxes.
 type zutUserSearchCache struct {
 	mu     sync.RWMutex
-	mboxes map[uint64]map[uint32]*zutSearchDoc
+	mboxes map[uint64]map[uint32][]byte
 }
 
 func newZutUserSearchCache() *zutUserSearchCache {
 	return &zutUserSearchCache{
-		mboxes: make(map[uint64]map[uint32]*zutSearchDoc),
+		mboxes: make(map[uint64]map[uint32][]byte),
 	}
 }
 
@@ -296,25 +301,30 @@ func zutBuildSearchDoc(username string, hdr textproto.Header, bodyBytes []byte) 
 	return zutSealMeta(username, comp.Bytes())
 }
 
-func zutDecodeSearchDoc(username string, stored []byte) (*zutSearchDoc, error) {
-	comp, err := zutOpenMeta(username, stored)
-	if err != nil {
-		return nil, err
-	}
+func zutUnpackDoc(comp []byte, scratch *bytes.Buffer) (*zutSearchDoc, error) {
 	zr, err := zlib.NewReader(bytes.NewReader(comp))
 	if err != nil {
 		return nil, err
 	}
 	defer zr.Close()
-	rawJSON, err := io.ReadAll(zr)
-	if err != nil {
+	scratch.Reset()
+	if _, err := io.Copy(scratch, zr); err != nil {
 		return nil, err
 	}
 	var doc zutSearchDoc
-	if err := json.Unmarshal(rawJSON, &doc); err != nil {
+	if err := json.Unmarshal(scratch.Bytes(), &doc); err != nil {
 		return nil, err
 	}
 	return &doc, nil
+}
+
+func zutDecodeSearchDoc(username string, stored []byte) (*zutSearchDoc, error) {
+	comp, err := zutOpenMeta(username, stored)
+	if err != nil {
+		return nil, err
+	}
+	var scratch bytes.Buffer
+	return zutUnpackDoc(comp, &scratch)
 }
 
 func zutSaveSearchDocTx(tx *sql.Tx, mboxID uint64, msgID uint32, doc []byte) error {
@@ -325,7 +335,8 @@ func zutSaveSearchDocTx(tx *sql.Tx, mboxID uint64, msgID uint32, doc []byte) err
 	return err
 }
 
-func (m *Mailbox) zutBuildDocFromExt(compressAlgo, extBodyKey string) (*zutSearchDoc, []byte, error) {
+// zutBuildCompFromExt opens and indexes a single message, returning (zlibBytes, sealedBytes, err).
+func (m *Mailbox) zutBuildCompFromExt(compressAlgo, extBodyKey string) ([]byte, []byte, error) {
 	bufferedBody, err := m.openBody(true, compressAlgo, extBodyKey)
 	if err != nil {
 		return nil, nil, err
@@ -344,11 +355,11 @@ func (m *Mailbox) zutBuildDocFromExt(compressAlgo, extBodyKey string) (*zutSearc
 	if err != nil {
 		return nil, nil, err
 	}
-	doc, err := zutDecodeSearchDoc(m.user.username, sealed)
+	comp, err := zutOpenMeta(m.user.username, sealed)
 	if err != nil {
 		return nil, nil, err
 	}
-	return doc, sealed, nil
+	return comp, sealed, nil
 }
 
 type zutSearchRowMeta struct {
@@ -358,6 +369,34 @@ type zutSearchRowMeta struct {
 	extBodyKey   string
 	compressAlgo string
 	flags        []string
+}
+
+type zutPendingDoc struct {
+	msgId  uint32
+	sealed []byte
+}
+
+func (m *Mailbox) zutFlushBackfill(batch []zutPendingDoc) {
+	if len(batch) == 0 {
+		return
+	}
+	tx, err := m.parent.db.Begin(false)
+	if err != nil {
+		for _, item := range batch {
+			_, _ = m.parent.db.Exec(`INSERT OR REPLACE INTO zut_search_docs(mboxId, msgId, doc) VALUES (?, ?, ?)`, m.id, item.msgId, item.sealed)
+		}
+		return
+	}
+	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO zut_search_docs(mboxId, msgId, doc) VALUES (?, ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		return
+	}
+	for _, item := range batch {
+		_, _ = stmt.Exec(m.id, item.msgId, item.sealed)
+	}
+	_ = stmt.Close()
+	_ = tx.Commit()
 }
 
 func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]uint32, error) {
@@ -397,7 +436,7 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 	cache.mu.Lock()
 	mboxDocs := cache.mboxes[m.id]
 	if mboxDocs == nil {
-		mboxDocs = make(map[uint32]*zutSearchDoc, len(metas))
+		mboxDocs = make(map[uint32][]byte, len(metas))
 		cache.mboxes[m.id] = mboxDocs
 	}
 	// Prune expunged messages from in-memory cache.
@@ -415,7 +454,7 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 	cache.mu.Unlock()
 
 	if len(missing) > 0 {
-		loaded := make(map[uint32]*zutSearchDoc, len(missing))
+		loaded := make(map[uint32][]byte, len(missing))
 		docRows, err := m.parent.db.Query(`SELECT msgId, doc FROM zut_search_docs WHERE mboxId = ?`, m.id)
 		if err == nil {
 			for docRows.Next() {
@@ -427,40 +466,52 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 				if _, ok := present[id]; !ok {
 					continue
 				}
-				// Only decode if not already cached.
 				cache.mu.RLock()
 				_, already := mboxDocs[id]
 				cache.mu.RUnlock()
 				if already {
 					continue
 				}
-				if doc, err := zutDecodeSearchDoc(m.user.username, blob); err == nil {
-					loaded[id] = doc
+				if comp, err := zutOpenMeta(m.user.username, blob); err == nil {
+					loaded[id] = comp
 				}
 			}
 			docRows.Close()
 		}
 
-		// Backfill any messages that still have no row in zut_search_docs.
+		// Backfill any messages that still have no row in zut_search_docs, batched in transactions.
+		pending := make([]zutPendingDoc, 0, zutBackfillBatch)
+		built := 0
 		for _, r := range missing {
 			if _, ok := loaded[r.msgId]; ok {
 				continue
 			}
-			doc, sealed, err := m.zutBuildDocFromExt(r.compressAlgo, r.extBodyKey)
+			comp, sealed, err := m.zutBuildCompFromExt(r.compressAlgo, r.extBodyKey)
 			if err != nil {
 				m.parent.logMboxErr(m, err, "zutSearchMessages: backfill", r.extBodyKey)
 				continue
 			}
-			loaded[r.msgId] = doc
+			loaded[r.msgId] = comp
 			if len(sealed) > 0 {
-				_, _ = m.parent.db.Exec(`INSERT OR REPLACE INTO zut_search_docs(mboxId, msgId, doc) VALUES (?, ?, ?)`, m.id, r.msgId, sealed)
+				pending = append(pending, zutPendingDoc{msgId: r.msgId, sealed: sealed})
+				if len(pending) >= zutBackfillBatch {
+					m.zutFlushBackfill(pending)
+					pending = pending[:0]
+				}
 			}
+			built++
+			if built%zutBackfillGCCad == 0 {
+				runtime.GC()
+			}
+		}
+		if len(pending) > 0 {
+			m.zutFlushBackfill(pending)
 		}
 
 		if len(loaded) > 0 {
 			cache.mu.Lock()
-			for id, doc := range loaded {
-				mboxDocs[id] = doc
+			for id, comp := range loaded {
+				mboxDocs[id] = comp
 			}
 			cache.mu.Unlock()
 		}
@@ -469,6 +520,7 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 	cache.mu.RLock()
 	defer cache.mu.RUnlock()
 
+	var scratch bytes.Buffer
 	var res []uint32
 	for _, r := range metas {
 		var seqNum uint32
@@ -479,7 +531,13 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 				continue
 			}
 		}
-		doc := mboxDocs[r.msgId]
+		if !zutMatchMetaOnly(r, seqNum, criteria) {
+			continue
+		}
+		var doc *zutSearchDoc
+		if comp := mboxDocs[r.msgId]; len(comp) > 0 {
+			doc, _ = zutUnpackDoc(comp, &scratch)
+		}
 		if zutMatchCriteria(r, doc, seqNum, criteria) {
 			if uid {
 				res = append(res, r.msgId)
@@ -515,7 +573,9 @@ func zutBeforeDay(t, ref time.Time) bool {
 	return td < rd
 }
 
-func zutMatchCriteria(meta zutSearchRowMeta, doc *zutSearchDoc, seqNum uint32, c *imap.SearchCriteria) bool {
+// zutMatchMetaOnly checks top-level metadata criteria without decompressing the search doc.
+// Criteria inside Not/Or are evaluated later by zutMatchCriteria.
+func zutMatchMetaOnly(meta zutSearchRowMeta, seqNum uint32, c *imap.SearchCriteria) bool {
 	if c.SeqNum != nil && !c.SeqNum.Contains(seqNum) {
 		return false
 	}
@@ -544,6 +604,13 @@ func zutMatchCriteria(meta zutSearchRowMeta, doc *zutSearchDoc, seqNum uint32, c
 		if slices.Contains(meta.flags, f) {
 			return false
 		}
+	}
+	return true
+}
+
+func zutMatchCriteria(meta zutSearchRowMeta, doc *zutSearchDoc, seqNum uint32, c *imap.SearchCriteria) bool {
+	if !zutMatchMetaOnly(meta, seqNum, c) {
+		return false
 	}
 
 	if !c.SentSince.IsZero() || !c.SentBefore.IsZero() {
