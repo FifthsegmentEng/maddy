@@ -63,10 +63,9 @@ type zutSearchDoc struct {
 }
 
 type zutMboxIndex struct {
-	docs     map[uint32][]byte   // msgId -> zlib-compressed JSON doc
-	postings map[uint32][]byte   // 24-bit trigram -> delta-varint encoded sorted msgIds
-	lastID   map[uint32]uint32   // last msgId appended to each trigram posting list
-	indexed  map[uint32]struct{} // msgIds already indexed into postings
+	docs     map[uint32][]byte // msgId -> zlib-compressed JSON doc
+	postings map[uint32][]byte // 24-bit trigram -> delta-varint encoded sorted msgIds
+	lastID   map[uint32]uint32 // last msgId appended to each trigram posting list
 }
 
 func newZutMboxIndex(capHint int) *zutMboxIndex {
@@ -74,7 +73,6 @@ func newZutMboxIndex(capHint int) *zutMboxIndex {
 		docs:     make(map[uint32][]byte, capHint),
 		postings: make(map[uint32][]byte, 16384),
 		lastID:   make(map[uint32]uint32, 16384),
-		indexed:  make(map[uint32]struct{}, capHint),
 	}
 }
 
@@ -403,14 +401,9 @@ func zutExtractUniqueTrigrams(doc *zutSearchDoc, seen map[uint32]uint32, stamp u
 }
 
 func (idx *zutMboxIndex) addTrigramsMonotonic(msgId uint32, trigrams []uint32, varintBuf *[binary.MaxVarintLen32]byte) {
-	if _, ok := idx.indexed[msgId]; ok {
-		return
-	}
 	for _, tri := range trigrams {
 		prev := idx.lastID[tri]
 		if msgId <= prev && prev != 0 {
-			// Out-of-order msgId: shouldn't happen when sorted, skip to keep posting list monotonic.
-			// (Fallback: callers can rebuild postings if ever needed, or we only index monotonic.)
 			continue
 		}
 		delta := msgId - prev
@@ -418,7 +411,6 @@ func (idx *zutMboxIndex) addTrigramsMonotonic(msgId uint32, trigrams []uint32, v
 		n := binary.PutUvarint(varintBuf[:], uint64(delta))
 		idx.postings[tri] = append(idx.postings[tri], varintBuf[:n]...)
 	}
-	idx.indexed[msgId] = struct{}{}
 }
 
 func zutDecodePostings(b []byte) []uint32 {
@@ -734,18 +726,78 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 	cache.mu.Unlock()
 
 	if len(missing) > 0 {
+		type rawDocRow struct {
+			id   uint32
+			blob []byte
+		}
 		type loadedItem struct {
 			id       uint32
 			comp     []byte
 			trigrams []uint32
 		}
-		var items []loadedItem
-		type rawDocRow struct {
-			id   uint32
-			blob []byte
+
+		const loadBatchSize = 500
+		loadedSet := make(map[uint32]struct{}, len(missing))
+		var varintBuf [binary.MaxVarintLen32]byte
+		processed := 0
+
+		processBatch := func(batch []rawDocRow) {
+			if len(batch) == 0 {
+				return
+			}
+			out := make([]loadedItem, len(batch))
+			okFlags := make([]bool, len(batch))
+			workers := min(max(runtime.GOMAXPROCS(0), 1), len(batch))
+			var wg sync.WaitGroup
+			chunk := (len(batch) + workers - 1) / workers
+			for w := 0; w < workers; w++ {
+				start := w * chunk
+				end := min(start+chunk, len(batch))
+				if start >= end {
+					break
+				}
+				wg.Add(1)
+				go func(s, e int) {
+					defer wg.Done()
+					var unpacker zutUnpacker
+					defer unpacker.close()
+					seen := make(map[uint32]uint32, 2048)
+					for i := s; i < e; i++ {
+						comp, err := zutOpenMeta(m.user.username, batch[i].blob)
+						if err != nil {
+							continue
+						}
+						var trigrams []uint32
+						if doc, err := unpacker.unpack(comp); err == nil {
+							trigrams = zutExtractUniqueTrigrams(doc, seen, uint32(i+1))
+						}
+						out[i] = loadedItem{id: batch[i].id, comp: comp, trigrams: trigrams}
+						okFlags[i] = true
+					}
+				}(start, end)
+			}
+			wg.Wait()
+
+			cache.mu.Lock()
+			for i, ok := range okFlags {
+				if !ok {
+					continue
+				}
+				it := &out[i]
+				mboxIdx.docs[it.id] = it.comp
+				mboxIdx.addTrigramsMonotonic(it.id, it.trigrams, &varintBuf)
+				loadedSet[it.id] = struct{}{}
+			}
+			cache.mu.Unlock()
+
+			processed += len(batch)
+			if processed%2000 == 0 {
+				runtime.GC()
+			}
 		}
-		var rawRows []rawDocRow
-		docRows, err := m.parent.db.Query(`SELECT msgId, doc FROM zut_search_docs WHERE mboxId = ?`, m.id)
+
+		batch := make([]rawDocRow, 0, loadBatchSize)
+		docRows, err := m.parent.db.Query(`SELECT msgId, doc FROM zut_search_docs WHERE mboxId = ? ORDER BY msgId ASC`, m.id)
 		if err == nil {
 			for docRows.Next() {
 				var id uint32
@@ -762,51 +814,17 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 				if already {
 					continue
 				}
-				rawRows = append(rawRows, rawDocRow{id: id, blob: append([]byte(nil), blob...)})
+				batch = append(batch, rawDocRow{id: id, blob: append([]byte(nil), blob...)})
+				if len(batch) >= loadBatchSize {
+					processBatch(batch)
+					batch = batch[:0]
+				}
 			}
 			docRows.Close()
 		}
-
-		loadedSet := make(map[uint32]struct{}, len(rawRows))
-		if len(rawRows) > 0 {
-			out := make([]loadedItem, len(rawRows))
-			okFlags := make([]bool, len(rawRows))
-			workers := min(max(runtime.GOMAXPROCS(0), 1), len(rawRows))
-			var wg sync.WaitGroup
-			chunk := (len(rawRows) + workers - 1) / workers
-			for w := 0; w < workers; w++ {
-				start := w * chunk
-				end := min(start+chunk, len(rawRows))
-				if start >= end {
-					break
-				}
-				wg.Add(1)
-				go func(s, e int) {
-					defer wg.Done()
-					var unpacker zutUnpacker
-					defer unpacker.close()
-					seen := make(map[uint32]uint32, 2048)
-					for i := s; i < e; i++ {
-						comp, err := zutOpenMeta(m.user.username, rawRows[i].blob)
-						if err != nil {
-							continue
-						}
-						var trigrams []uint32
-						if doc, err := unpacker.unpack(comp); err == nil {
-							trigrams = zutExtractUniqueTrigrams(doc, seen, uint32(i+1))
-						}
-						out[i] = loadedItem{id: rawRows[i].id, comp: comp, trigrams: trigrams}
-						okFlags[i] = true
-					}
-				}(start, end)
-			}
-			wg.Wait()
-			for i, ok := range okFlags {
-				if ok {
-					items = append(items, out[i])
-					loadedSet[out[i].id] = struct{}{}
-				}
-			}
+		if len(batch) > 0 {
+			processBatch(batch)
+			batch = nil
 		}
 
 		// Backfill any messages that still have no row in zut_search_docs, batched in transactions.
@@ -828,7 +846,10 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 			if doc, err := backfillUnpacker.unpack(comp); err == nil {
 				trigrams = zutExtractUniqueTrigrams(doc, backfillSeen, uint32(built+1))
 			}
-			items = append(items, loadedItem{id: r.msgId, comp: comp, trigrams: trigrams})
+			cache.mu.Lock()
+			mboxIdx.docs[r.msgId] = comp
+			mboxIdx.addTrigramsMonotonic(r.msgId, trigrams, &varintBuf)
+			cache.mu.Unlock()
 			if len(sealed) > 0 {
 				pending = append(pending, zutPendingDoc{msgId: r.msgId, sealed: sealed})
 				if len(pending) >= zutBackfillBatch {
@@ -843,19 +864,6 @@ func (m *Mailbox) zutSearchMessages(uid bool, criteria *imap.SearchCriteria) ([]
 		}
 		if len(pending) > 0 {
 			m.zutFlushBackfill(pending)
-		}
-
-		if len(items) > 0 {
-			sort.Slice(items, func(i, j int) bool { return items[i].id < items[j].id })
-			var varintBuf [binary.MaxVarintLen32]byte
-			cache.mu.Lock()
-			for i := range items {
-				it := &items[i]
-				mboxIdx.docs[it.id] = it.comp
-				mboxIdx.addTrigramsMonotonic(it.id, it.trigrams, &varintBuf)
-				it.trigrams = nil
-			}
-			cache.mu.Unlock()
 		}
 	}
 
