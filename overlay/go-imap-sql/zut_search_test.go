@@ -2,6 +2,7 @@ package imapsql
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net/textproto"
 	"sync"
 	"testing"
@@ -88,7 +89,7 @@ func TestZutSearchDocAndMatch(t *testing.T) {
 		t.Fatal("expected <style> block to be stripped")
 	}
 
-	// Verify Bloom filter + zutUnpacker reuse.
+	// Verify trigram inverted index + zutUnpacker reuse.
 	comp, err := ActiveCryptHook.OpenMeta("alice@zut.no", sealed)
 	if err != nil {
 		t.Fatalf("OpenMeta: %v", err)
@@ -104,22 +105,27 @@ func TestZutSearchDocAndMatch(t *testing.T) {
 			t.Fatalf("unpack mismatch: got %q want %q", uDoc.Body, doc.Body)
 		}
 	}
-	bloom := zutComputeBloom(doc)
-	if !zutCompileBloomQuery(&imap.SearchCriteria{Body: []string{"boarding pass"}}).mayMatch(&bloom) {
-		t.Fatal("expected Bloom filter to match 'boarding pass'")
+	idx := newZutMboxIndex(2)
+	seen := make(map[uint32]uint32, 256)
+	var vbuf [binary.MaxVarintLen32]byte
+	idx.addTrigramsMonotonic(42, zutExtractUniqueTrigrams(doc, seen, 1), &vbuf)
+	idx.addTrigramsMonotonic(99, zutExtractUniqueTrigrams(&zutSearchDoc{AllHdrs: "from: bob@example.com", Body: "unrelated message"}, seen, 2), &vbuf)
+
+	if cands, ok := idx.queryCandidates(&imap.SearchCriteria{Body: []string{"boarding pass"}}); !ok || len(cands) != 1 || cands[0] != 42 {
+		t.Fatalf("expected [42] for 'boarding pass', got %v (ok=%v)", cands, ok)
 	}
-	if !zutCompileBloomQuery(&imap.SearchCriteria{Header: textproto.MIMEHeader{"Subject": {"Flight Ticket"}}}).mayMatch(&bloom) {
-		t.Fatal("expected Bloom filter to match Subject 'Flight Ticket'")
+	if cands, ok := idx.queryCandidates(&imap.SearchCriteria{Header: textproto.MIMEHeader{"Subject": {"Flight Ticket"}}}); !ok || len(cands) != 1 || cands[0] != 42 {
+		t.Fatalf("expected [42] for Subject 'Flight Ticket', got %v (ok=%v)", cands, ok)
 	}
-	if zutCompileBloomQuery(&imap.SearchCriteria{Text: []string{"xyzzynonexistent999"}}).mayMatch(&bloom) {
-		t.Fatal("expected Bloom filter to reject 'xyzzynonexistent999'")
+	if cands, ok := idx.queryCandidates(&imap.SearchCriteria{Text: []string{"xyzzynonexistent999"}}); !ok || len(cands) != 0 {
+		t.Fatalf("expected empty for 'xyzzynonexistent999', got %v (ok=%v)", cands, ok)
 	}
-	if !zutCompileBloomQuery(&imap.SearchCriteria{
+	if cands, ok := idx.queryCandidates(&imap.SearchCriteria{
 		Or: [][2]*imap.SearchCriteria{{
-			{Text: []string{"xyzzynonexistent999"}},
+			{Text: []string{"unrelated"}},
 			{Body: []string{"boarding"}},
 		}},
-	}).mayMatch(&bloom) {
-		t.Fatal("expected Bloom filter OR query to match")
+	}); !ok || len(cands) != 2 || cands[0] != 42 || cands[1] != 99 {
+		t.Fatalf("expected [42 99] for OR query, got %v (ok=%v)", cands, ok)
 	}
 }
