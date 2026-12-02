@@ -1102,3 +1102,193 @@ func zutMatchCriteria(meta zutSearchRowMeta, doc *zutSearchDoc, seqNum uint32, c
 	}
 	return true
 }
+
+// zutSortByDate sorts msgIds by their email Date header timestamp (zut_sent_dates),
+// backfilling any missing rows from zut_search_docs (falling back to msgs.date).
+func (m *Mailbox) zutSortByDate(uid bool, reverse bool, msgs []uint32) ([]uint32, bool) {
+	if len(msgs) == 0 {
+		return nil, true
+	}
+
+	dates := make(map[uint32]int64, len(msgs))
+	rows, err := m.parent.db.Query(`SELECT msgId, sentDate FROM zut_sent_dates WHERE mboxId = ?`, m.id)
+	if err != nil {
+		return nil, false
+	}
+	for rows.Next() {
+		var id uint32
+		var ts int64
+		if err := rows.Scan(&id, &ts); err == nil {
+			dates[id] = ts
+		}
+	}
+	rows.Close()
+
+	var missing []uint32
+	for _, id := range msgs {
+		if _, ok := dates[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+
+	if len(missing) > 0 {
+		missingSet := make(map[uint32]struct{}, len(missing))
+		for _, id := range missing {
+			missingSet[id] = struct{}{}
+		}
+
+		// Load arrival dates as fallback for any message without SentUnix.
+		arrRows, err := m.parent.db.Query(`SELECT msgId, date FROM msgs WHERE mboxId = ?`, m.id)
+		if err == nil {
+			for arrRows.Next() {
+				var id uint32
+				var ts int64
+				if err := arrRows.Scan(&id, &ts); err == nil {
+					if _, need := missingSet[id]; need {
+						dates[id] = ts
+					}
+				}
+			}
+			arrRows.Close()
+		}
+
+		type rawRow struct {
+			id   uint32
+			blob []byte
+		}
+		type dateItem struct {
+			id uint32
+			ts int64
+		}
+		flushDates := func(items []dateItem) {
+			if len(items) == 0 {
+				return
+			}
+			tx, err := m.parent.db.Begin(false)
+			if err != nil {
+				return
+			}
+			stmt, err := tx.Prepare(`INSERT OR REPLACE INTO zut_sent_dates(mboxId, msgId, sentDate) VALUES (?, ?, ?)`)
+			if err != nil {
+				_ = tx.Rollback()
+				return
+			}
+			for _, it := range items {
+				_, _ = stmt.Exec(m.id, it.id, it.ts)
+			}
+			_ = stmt.Close()
+			_ = tx.Commit()
+		}
+
+		processBatch := func(batch []rawRow) {
+			if len(batch) == 0 {
+				return
+			}
+			out := make([]dateItem, len(batch))
+			okFlags := make([]bool, len(batch))
+			workers := min(max(runtime.GOMAXPROCS(0), 1), len(batch))
+			var wg sync.WaitGroup
+			chunk := (len(batch) + workers - 1) / workers
+			for w := 0; w < workers; w++ {
+				start := w * chunk
+				end := min(start+chunk, len(batch))
+				if start >= end {
+					break
+				}
+				wg.Add(1)
+				go func(s, e int) {
+					defer wg.Done()
+					var unpacker zutUnpacker
+					defer unpacker.close()
+					for i := s; i < e; i++ {
+						comp, err := zutOpenMeta(m.user.username, batch[i].blob)
+						if err != nil {
+							continue
+						}
+						doc, err := unpacker.unpack(comp)
+						if err != nil || doc.SentUnix == 0 {
+							continue
+						}
+						out[i] = dateItem{id: batch[i].id, ts: doc.SentUnix}
+						okFlags[i] = true
+					}
+				}(start, end)
+			}
+			wg.Wait()
+
+			var toSave []dateItem
+			for i, ok := range okFlags {
+				if ok {
+					dates[out[i].id] = out[i].ts
+					toSave = append(toSave, out[i])
+				}
+			}
+			flushDates(toSave)
+		}
+
+		const batchSize = 500
+		batch := make([]rawRow, 0, batchSize)
+		docRows, err := m.parent.db.Query(`SELECT msgId, doc FROM zut_search_docs WHERE mboxId = ?`, m.id)
+		if err == nil {
+			for docRows.Next() {
+				var id uint32
+				var blob []byte
+				if err := docRows.Scan(&id, &blob); err != nil {
+					continue
+				}
+				if _, need := missingSet[id]; !need {
+					continue
+				}
+				batch = append(batch, rawRow{id: id, blob: append([]byte(nil), blob...)})
+				if len(batch) >= batchSize {
+					processBatch(batch)
+					batch = batch[:0]
+				}
+			}
+			docRows.Close()
+		}
+		if len(batch) > 0 {
+			processBatch(batch)
+		}
+
+		// Save fallback arrival dates for any missing rows that had no SentUnix.
+		var fallbackSave []dateItem
+		for _, id := range missing {
+			if ts, ok := dates[id]; ok {
+				fallbackSave = append(fallbackSave, dateItem{id: id, ts: ts})
+				if len(fallbackSave) >= 500 {
+					flushDates(fallbackSave)
+					fallbackSave = fallbackSave[:0]
+				}
+			}
+		}
+		flushDates(fallbackSave)
+	}
+
+	sorted := make([]uint32, len(msgs))
+	copy(sorted, msgs)
+	sort.Slice(sorted, func(i, j int) bool {
+		ti, tj := dates[sorted[i]], dates[sorted[j]]
+		if ti != tj {
+			if reverse {
+				return ti > tj
+			}
+			return ti < tj
+		}
+		if reverse {
+			return sorted[i] > sorted[j]
+		}
+		return sorted[i] < sorted[j]
+	})
+
+	if !uid {
+		out := make([]uint32, 0, len(sorted))
+		for _, id := range sorted {
+			if seq, ok := m.handle.UidAsSeq(id); ok {
+				out = append(out, seq)
+			}
+		}
+		return out, true
+	}
+	return sorted, true
+}
